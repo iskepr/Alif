@@ -1,0 +1,695 @@
+name: Alif Release & Build
+
+on:
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "documents/**"
+      - "README.md"
+      - "LICENSE"
+  pull_request:
+    branches: ["main"]
+    paths-ignore:
+      - "documents/**"
+      - "README.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "تجاوز فحص تغيير رقم الإصدار وإنشاء إصدار جديد"
+        required: false
+        default: false
+        type: boolean
+      skip_aur:
+        description: "تخطي تحديث حزم AUR (alif / alif-git)"
+        required: false
+        default: false
+        type: boolean
+      skip_telegram:
+        description: "تخطي إرسال إشعار تيليجرام"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  VERSION_FILE: "source/AlifCore/Include/Main/AlifVersion.h"
+  CHANGELOG_FILE: "documents/ما الجديد.md"
+  SMOKE_TEST_FILE: "examples/Statements.alif"
+  SOLUTION_FILE_PATH: "winBuild/Alif.sln"
+  TELEGRAM_THREAD_ID: "22363"
+
+jobs:
+  # ====================================================
+  # 1. المرحلة الأولى: التحقق من الإصدار ومقارنته بأعلى Tag (Prepare & Resolve)
+  # ====================================================
+  prepare:
+    name: Prepare, Validate & Resolve Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_underscore: ${{ steps.version.outputs.version_underscore }}
+      current_tag: ${{ steps.version.outputs.current_tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      is_new_release: ${{ steps.version.outputs.is_new_release }}
+    steps:
+      - name: Checkout Code (No Submodules)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Alif Version & Compare with Highest Tag
+        id: version
+        shell: bash
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+
+          extract_ver() {
+            grep -E '^#define[[:space:]]+ALIF_VERSION[[:space:]]+' "$1" \
+              | sed -E 's/.*"([^"]+)".*/\1/' \
+              | tr -d '[:space:]'
+          }
+
+          VERSION_NAME="$(extract_ver "$VERSION_FILE")"
+          if [[ -z "$VERSION_NAME" ]]; then
+            echo "::error ::تعذّر استخراج ALIF_VERSION من $VERSION_FILE"
+            exit 1
+          fi
+
+          RELEASE_LEVEL="$(grep -E '^#define[[:space:]]+ALIF_RELEASE_LEVEL[[:space:]]+' "$VERSION_FILE" | awk '{print $3}' | tr -d '[:space:]')"
+          IS_PRERELEASE="false"
+          if [[ "$RELEASE_LEVEL" != "ALIF_RELEASE_LEVEL_FINAL" ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          TAG="v${VERSION_NAME}"
+          VERSION_UNDERSCORE="${VERSION_NAME//./_}"
+
+          LATEST_TAG="$(git tag --sort=-v:refname | head -n1 || echo "")"
+          LATEST_VER="${LATEST_TAG#v}"
+
+          IS_NEWER="$(python3 - "$VERSION_NAME" "$LATEST_VER" << 'PY'
+          import re, sys
+
+          def parse_ver(v):
+              if not v:
+                  return ((0, 0, 0), 1, "")
+              main, _, pre = v.partition("-")
+              nums = tuple(int(x) for x in re.findall(r"\d+", main)[:3])
+              nums = nums + (0,) * (3 - len(nums))
+              return (nums, 0 if pre else 1, pre)
+
+          cur, prev = sys.argv[1], sys.argv[2]
+          print("true" if (not prev or parse_ver(cur) > parse_ver(prev)) else "false")
+          PY
+          )"
+
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_underscore=${VERSION_UNDERSCORE}"
+            echo "current_tag=${TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.ref }}" != "refs/heads/main" || "${{ github.event_name }}" == "pull_request" ]]; then
+            echo "is_new_release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::Branch/PR verification build active for ${TAG}."
+          elif [[ "${{ inputs.force_release }}" == "true" ]]; then
+            echo "is_new_release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice ::Force release enabled for ${TAG}. Full release path active."
+          elif git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "is_new_release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::Version ${TAG} already tagged. Build & test verification path active."
+          elif [[ "$IS_NEWER" == "true" ]]; then
+            echo "is_new_release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice ::New Version ${TAG} is newer than ${LATEST_TAG:-none}. Production release path active."
+          else
+            echo "is_new_release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::Version ${VERSION_NAME} is not newer than ${LATEST_TAG}. Build & test verification path active."
+          fi
+
+          {
+            echo "### فحص إصدار لغة ألف"
+            echo "- **الإصدار الحالي:** \`${VERSION_NAME}\`"
+            echo "- **أعلى Git Tag:** \`${LATEST_TAG:-لا يوجد}\`"
+            echo "- **أحدث من أعلى Tag:** \`${IS_NEWER}\`"
+            echo "- **نسخة تجريبية (Pre-release):** \`${IS_PRERELEASE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ====================================================
+  # 2. المرحلة الثانية: البناء + اختبار التشغيل الفعلي (Build & Test)
+  # ====================================================
+
+  # ── 2A: لينكس (x64 و aarch64) ──
+  build_linux:
+    name: Build & Test Linux (${{ matrix.arch_label }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch_label: x64
+            arch_tag: linuxx64
+          - os: ubuntu-24.04-arm
+            arch_label: aarch64
+            arch_tag: linuxaarch64
+    defaults:
+      run:
+        working-directory: ./linuxBuild
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Configure
+        run: ./configure
+
+      - name: Build Release
+        run: make -j"$(nproc)" release
+
+      - name: Smoke Test - Run Statements.alif
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ALIF_BIN="linuxBuild/build/alif"
+          if [[ ! -x "$ALIF_BIN" ]]; then
+            echo "::error ::لم يتم العثور على الملف التنفيذي ${ALIF_BIN} بعد البناء"
+            exit 1
+          fi
+          echo "🧪 تشغيل اختبار ${SMOKE_TEST_FILE} باستخدام ${ALIF_BIN}..."
+          printf '1\n%.0s' {1..50} | timeout 30 "$ALIF_BIN" "${{ env.SMOKE_TEST_FILE }}"
+          echo "✅ نجح اختبار التشغيل على لينكس (${{ matrix.arch_label }})"
+
+      - name: Strip & Stage Linux Binary (Raw)
+        if: needs.prepare.outputs.is_new_release == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-${{ matrix.arch_tag }}"
+          mkdir -p dist/artifacts
+          cp "linuxBuild/build/alif" "dist/artifacts/${BIN_NAME}"
+          strip --strip-unneeded "dist/artifacts/${BIN_NAME}" || true
+          chmod +x "dist/artifacts/${BIN_NAME}"
+
+      - name: Upload Linux Binary
+        if: needs.prepare.outputs.is_new_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alif-${{ matrix.arch_tag }}
+          path: dist/artifacts/aliflang-*
+          retention-days: 5
+
+  # ── 2B: ماك (x64 و arm64) ──
+  build_macos:
+    name: Build & Test macOS (${{ matrix.arch_label }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch_label: x64
+            arch_tag: macx64
+          - os: macos-latest
+            arch_label: arm64
+            arch_tag: macarm64
+    defaults:
+      run:
+        working-directory: ./linuxBuild
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Configure
+        run: ./configure
+
+      - name: Build Release
+        run: make -j"$(sysctl -n hw.ncpu)" release
+
+      - name: Smoke Test - Run Statements.alif
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ALIF_BIN="linuxBuild/build/alif"
+          if [[ ! -x "$ALIF_BIN" ]]; then
+            echo "::error ::لم يتم العثور على الملف التنفيذي ${ALIF_BIN} على macOS"
+            exit 1
+          fi
+          echo "🧪 تشغيل اختبار ${SMOKE_TEST_FILE} باستخدام ${ALIF_BIN}..."
+          printf '1\n%.0s' {1..50} | perl -e 'alarm 30; exec @ARGV' "$ALIF_BIN" "${{ env.SMOKE_TEST_FILE }}"
+          echo "✅ نجح اختبار التشغيل على macOS (${{ matrix.arch_label }})"
+
+      - name: Strip & Stage macOS Binary (Raw)
+        if: needs.prepare.outputs.is_new_release == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-${{ matrix.arch_tag }}"
+          mkdir -p dist/artifacts
+          cp "linuxBuild/build/alif" "dist/artifacts/${BIN_NAME}"
+          strip -S -x "dist/artifacts/${BIN_NAME}" || true
+          chmod +x "dist/artifacts/${BIN_NAME}"
+
+      - name: Upload macOS Binary
+        if: needs.prepare.outputs.is_new_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alif-${{ matrix.arch_tag }}
+          path: dist/artifacts/aliflang-*
+          retention-days: 5
+
+  # ── 2C: ويندوز (x64 و ARM64) ──
+  build_windows:
+    name: Build & Test Windows (${{ matrix.arch_label }})
+    needs: [prepare]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            arch_label: x64
+            arch_tag: winx64
+          - platform: ARM64
+            arch_label: ARM64
+            arch_tag: winarm64
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check Solution Platform Support
+        id: sln-check
+        shell: pwsh
+        run: |
+          $plat = "${{ matrix.platform }}"
+          if (Select-String -Path "${{ env.SOLUTION_FILE_PATH }}" -Pattern "\|$plat" -Quiet) {
+            echo "supported=true" >> $env:GITHUB_OUTPUT
+          } else {
+            echo "supported=false" >> $env:GITHUB_OUTPUT
+            Write-Warning "⚠️ منصة $plat غير معرّفة داخل ${{ env.SOLUTION_FILE_PATH }} بعد (أضفها من Visual Studio Configuration Manager)."
+          }
+
+      - name: Add MSBuild to PATH
+        if: steps.sln-check.outputs.supported == 'true'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Release
+        if: steps.sln-check.outputs.supported == 'true'
+        run: msbuild /m /p:Configuration=Release /p:Platform=${{ matrix.platform }} "${{ env.SOLUTION_FILE_PATH }}"
+
+      - name: Smoke Test - Run Statements.alif (30s Timeout)
+        if: steps.sln-check.outputs.supported == 'true'
+        shell: pwsh
+        run: |
+          $plat = "${{ matrix.platform }}"
+          $alifExe = Get-ChildItem -Path "winBuild" -Recurse -Filter "alif*.exe" |
+            Where-Object { $_.FullName -match "\\Release\\" } |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          if (-not $alifExe) {
+            Write-Error "❌ لم يتم العثور على alif.exe بعد البناء"
+            exit 1
+          }
+
+          if ($plat -eq "ARM64") {
+            Write-Host "ℹ️ تخطي التشغيل المباشر لـ ARM64 على بيئة x64؛ التحقق من وجود الملف التنفيذي تم بنجاح: $alifExe"
+            exit 0
+          }
+
+          Write-Host "🧪 تشغيل اختبار $env:SMOKE_TEST_FILE باستخدام $alifExe (مهلة 30 ثانية)..."
+          $stdinFile = New-TemporaryFile
+          1..50 | ForEach-Object { "1" } | Set-Content -Path $stdinFile
+
+          $proc = Start-Process -FilePath $alifExe `
+            -ArgumentList $env:SMOKE_TEST_FILE `
+            -RedirectStandardInput $stdinFile.FullName `
+            -NoNewWindow -PassThru
+
+          if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill()
+            Remove-Item $stdinFile -Force -ErrorAction SilentlyContinue
+            Write-Error "❌ انتهت مهلة اختبار التشغيل (30 ثانية) على ويندوز!"
+            exit 124
+          }
+
+          Remove-Item $stdinFile -Force -ErrorAction SilentlyContinue
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "❌ فشل اختبار التشغيل على ويندوز برمز خروج: $($proc.ExitCode)"
+            exit $proc.ExitCode
+          }
+          Write-Host "✅ نجح اختبار التشغيل على ويندوز ($plat)"
+
+      - name: Stage Windows Binary (Raw EXE)
+        if: needs.prepare.outputs.is_new_release == 'true' && steps.sln-check.outputs.supported == 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version_underscore }}"
+          $tag = "${{ matrix.arch_tag }}"
+          $outDir = "dist/artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $alifExe = Get-ChildItem -Path "winBuild" -Recurse -Filter "alif*.exe" |
+            Where-Object { $_.FullName -match "\\Release\\" } |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          Copy-Item $alifExe "$outDir/aliflang-$ver-$tag.exe" -Force
+
+      - name: Upload Windows Binary
+        if: needs.prepare.outputs.is_new_release == 'true' && steps.sln-check.outputs.supported == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alif-${{ matrix.arch_tag }}
+          path: dist/artifacts/aliflang-*.exe
+          retention-days: 5
+
+  # ── 2D: أندرويد (arm64 via NDK) ──
+  build_android:
+    name: Build & Verify Android (arm64)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: ./linuxBuild
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Build Android arm64 via NDK
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_HOME:-$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)}"
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            echo "::error ::Android NDK غير متوفر على البيئة الحالية."
+            exit 1
+          fi
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          CXX_BIN="$TOOLCHAIN/bin/aarch64-linux-android24-clang++"
+
+          ./configure
+          # 1) بناء وتشغيل freezemodule على المضيف x86_64 لتوليد الملفات المجمدة
+          make -j"$(nproc)" build/freezemodule
+          # 2) مسح ملفات الكائنات (.o) للمضيف وبناء alif لـ Android arm64 (Makefile.in يتخطى تشغيل freezemodule تلقائياً عند وجود linux-android)
+          find build -name '*.o' -delete
+          make -j"$(nproc)" release CPP="${CXX_BIN}"
+
+      - name: Verify Android arm64 Binary
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ALIF_BIN="linuxBuild/build/alif"
+          if [[ ! -x "$ALIF_BIN" ]]; then
+            echo "::error ::لم يتم العثور على ملف أندرويد التنفيذي ${ALIF_BIN}"
+            exit 1
+          fi
+
+          file "$ALIF_BIN"
+          file "$ALIF_BIN" | grep -q "ARM aarch64" || {
+            echo "::error ::الملف الناتج ليس بمعمارية ARM aarch64"
+            exit 1
+          }
+          echo "✅ تم بناء والتحقق من ملف أندرويد ARM aarch64 بنجاح"
+
+      - name: Strip & Stage Android Binary (Raw)
+        if: needs.prepare.outputs.is_new_release == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_HOME:-$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)}"
+          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-androidarm64"
+          mkdir -p dist/artifacts
+          cp "linuxBuild/build/alif" "dist/artifacts/${BIN_NAME}"
+          "$STRIP_BIN" --strip-unneeded "dist/artifacts/${BIN_NAME}" || true
+          chmod +x "dist/artifacts/${BIN_NAME}"
+
+      - name: Upload Android Binary
+        if: needs.prepare.outputs.is_new_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alif-androidarm64
+          path: dist/artifacts/aliflang-*
+          retention-days: 5
+
+  # ====================================================
+  # 3. المرحلة الثالثة: استخراج التغييرات، البصمات، والنشر (GitHub Release)
+  # ====================================================
+  release:
+    name: Extract Notes, Attest & Publish Release
+    needs: [prepare, build_linux, build_macos, build_windows, build_android]
+    if: needs.prepare.outputs.is_new_release == 'true' && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: Production
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Download All Platform Binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum aliflang-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/aliflang-*"
+
+      - name: Fetch Previous Release Metadata (Before Publish)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -H "Authorization: token ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
+            > /tmp/prev_release.json || echo '{"assets":[]}' > /tmp/prev_release.json
+
+      - name: Extract Changelog Section for Release
+        shell: bash
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+          bash .github/scripts/extract-release-notes.sh \
+            --version "${{ needs.prepare.outputs.version_name }}" \
+            --version-file "${{ env.VERSION_FILE }}" \
+            --changelog "${{ env.CHANGELOG_FILE }}" \
+            --output "release_notes.md"
+
+      - name: Debug - Verify Release Notes & Binaries
+        run: |
+          echo "=========================================="
+          echo "📦 الملفات الجاهزة للنشر:"
+          ls -lh release-assets/
+          echo "------------------------------------------"
+          echo "📄 معاينة release_notes.md:"
+          head -25 release_notes.md
+          echo "=========================================="
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2.2.2 # يُفضّل تثبيته بـ commit SHA كامل
+        with:
+          tag_name: ${{ needs.prepare.outputs.current_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "${{ needs.prepare.outputs.version_name }} ألف"
+          body_path: release_notes.md
+          draft: false
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: false
+          files: |
+            release-assets/aliflang-*
+            release-assets/SHA256SUMS.txt
+
+      - name: Upload Release Notes Artifact (for Telegram)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-md
+          path: release_notes.md
+          retention-days: 1
+
+      - name: Compare Binary Sizes with Previous Release
+        run: |
+          echo "### أحجام ملفات الإصدار (${{ needs.prepare.outputs.current_tag }})" >> "$GITHUB_STEP_SUMMARY"
+          for file in release-assets/aliflang-*; do
+            NAME=$(basename "$file")
+            CUR_SIZE=$(stat -c %s "$file")
+            CUR_KB=$(awk "BEGIN {printf \"%.1f\", $CUR_SIZE/1024}")
+
+            SUFFIX="${NAME##*-}"
+            PREV_SIZE=$(jq -r --arg sfx "$SUFFIX" '.assets[]? | select(.name | endswith($sfx)) | .size' /tmp/prev_release.json | head -n1 || true)
+
+            if [[ -n "$PREV_SIZE" && "$PREV_SIZE" != "null" ]]; then
+              DIFF=$((CUR_SIZE - PREV_SIZE))
+              DIFF_KB=$(awk "BEGIN {printf \"%+.1f\", $DIFF/1024}")
+              echo "- **${NAME}**: ${CUR_KB} KB (${DIFF_KB} KB مقارنة بالإصدار السابق)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- **${NAME}**: ${CUR_KB} KB (أول رفع لهذه المنصة)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+  # ====================================================
+  # 4. المرحلة الرابعة: تحديث حزم AUR (alif و alif-git)
+  # ====================================================
+  update_aur:
+    name: Update AUR (${{ matrix.package }})
+    needs: [prepare, release]
+    if: needs.prepare.outputs.is_new_release == 'true' && !inputs.skip_aur && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: Production
+    container:
+      image: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [alif, alif-git]
+
+    steps:
+      - name: Install Arch Packaging & SSH Tools
+        run: |
+          pacman -Syu --noconfirm --needed git openssh base-devel pacman-contrib sudo
+
+      - name: Setup Non-Root Builder & AUR SSH
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+
+          mkdir -p /home/builder/.ssh
+          chmod 700 /home/builder/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/id_ed25519
+          chmod 600 /home/builder/.ssh/id_ed25519
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> /home/builder/.ssh/known_hosts
+          chown -R builder:builder /home/builder/.ssh
+
+      - name: Clone, Update PKGBUILD & Push to AUR
+        run: |
+          su - builder -c '
+            set -euo pipefail
+            PKG="${{ matrix.package }}"
+            VER="${{ needs.prepare.outputs.version_name }}"
+
+            git config --global user.name "Alif Release Bot"
+            git config --global user.email "bot@aliflang.org"
+
+            git clone "ssh://aur@aur.archlinux.org/${PKG}.git" "/tmp/${PKG}"
+            cd "/tmp/${PKG}"
+
+            sed -i -E "s/^pkgver=.*/pkgver=${VER}/" PKGBUILD
+            sed -i -E "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+
+            if [[ "$PKG" != *-git ]]; then
+              updpkgsums
+            fi
+
+            makepkg --printsrcinfo > .SRCINFO
+
+            if git diff --quiet; then
+              echo "::notice ::لا توجد تغييرات جديدة لحزمة ${PKG}."
+              exit 0
+            fi
+
+            git add PKGBUILD .SRCINFO
+            git commit -m "Update ${PKG} to ${VER}"
+            git push origin master
+          '
+
+  # ====================================================
+  # 5. المرحلة الخامسة: إرسال إشعار الإصدار إلى تيليجرام
+  # ====================================================
+  notify_telegram:
+    name: Notify Telegram Topic
+    needs: [prepare, release]
+    if: needs.prepare.outputs.is_new_release == 'true' && !inputs.skip_telegram && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: Production
+    continue-on-error: true
+    steps:
+      - name: Download Release Notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes-md
+
+      - name: Send Telegram Announcement
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          THREAD_ID: ${{ env.TELEGRAM_THREAD_ID }}
+          VER: ${{ needs.prepare.outputs.version_name }}
+          TAG: ${{ needs.prepare.outputs.current_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_URL="https://github.com/${REPO}/releases/tag/${TAG}"
+          BODY="$(cat release_notes.md)"
+
+          MSG="$(python3 - "$VER" "$RELEASE_URL" "$BODY" << 'PY'
+          import html, sys
+
+          ver, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
+          header = f"🚀 <b>إصدار جديد من لغة البرمجة العربية ألف ({html.escape(ver)})</b>\n\n"
+          footer = f"\n\n📥 <b>رابط التحميل والتفاصيل:</b>\n{html.escape(url)}"
+          budget = 3800 - len(header) - len(footer)
+
+          safe_lines = []
+          used = 0
+          for line in body.splitlines():
+              esc = html.escape(line)
+              if used + len(esc) + 1 > budget:
+                  safe_lines.append("...")
+                  break
+              safe_lines.append(esc)
+              used += len(esc) + 1
+
+          print(header + "\n".join(safe_lines) + footer)
+          PY
+          )"
+
+          curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID:-@aliflang}" \
+            -d "message_thread_id=${THREAD_ID}" \
+            -d "parse_mode=HTML" \
+            --data-urlencode "text=${MSG}"
