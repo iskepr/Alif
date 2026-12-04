@@ -21,7 +21,7 @@ on:
         default: false
         type: boolean
       skip_aur:
-        description: "تخطي تحديث حزم AUR (alif / alif-git)"
+        description: "تخطي تحديث حزمة AUR (alif)"
         required: false
         default: false
         type: boolean
@@ -214,22 +214,12 @@ jobs:
           path: dist/artifacts/aliflang-*
           retention-days: 5
 
-  # ── 2B: ماك (x64 و arm64) ──
-  build_macos:
-    name: Build & Test macOS (${{ matrix.arch_label }})
+  # ── 2B-1: ماك x64 (سريع — يدخل في الإصدار الفوري) ──
+  build_macos_x64:
+    name: Build & Test macOS (x64)
     needs: [prepare]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            arch_label: x64
-            arch_tag: macx64
-          - os: macos-latest
-            arch_label: arm64
-            arch_tag: macarm64
     defaults:
       run:
         working-directory: ./linuxBuild
@@ -252,29 +242,84 @@ jobs:
           set -euo pipefail
           ALIF_BIN="linuxBuild/build/alif"
           if [[ ! -x "$ALIF_BIN" ]]; then
-            echo "::error ::لم يتم العثور على الملف التنفيذي ${ALIF_BIN} على macOS"
+            echo "::error ::لم يتم العثور على الملف التنفيذي ${ALIF_BIN} على macOS x64"
             exit 1
           fi
           echo "🧪 تشغيل اختبار ${SMOKE_TEST_FILE} باستخدام ${ALIF_BIN}..."
           printf '1\n%.0s' {1..50} | perl -e 'alarm 30; exec @ARGV' "$ALIF_BIN" "${{ env.SMOKE_TEST_FILE }}"
-          echo "✅ نجح اختبار التشغيل على macOS (${{ matrix.arch_label }})"
+          echo "✅ نجح اختبار التشغيل على macOS (x64)"
 
-      - name: Strip & Stage macOS Binary (Raw)
+      - name: Strip & Stage macOS x64 Binary (Raw)
         if: needs.prepare.outputs.is_new_release == 'true'
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-${{ matrix.arch_tag }}"
+          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-macx64"
           mkdir -p dist/artifacts
           cp "linuxBuild/build/alif" "dist/artifacts/${BIN_NAME}"
           strip -S -x "dist/artifacts/${BIN_NAME}" || true
           chmod +x "dist/artifacts/${BIN_NAME}"
 
-      - name: Upload macOS Binary
+      - name: Upload macOS x64 Binary
         if: needs.prepare.outputs.is_new_release == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: alif-${{ matrix.arch_tag }}
+          name: alif-macx64
+          path: dist/artifacts/aliflang-*
+          retention-days: 5
+
+  # ── 2B-2: ماك arm64 (مستقل وغير معطِّل — يُلحق بالإصدار تلقائياً فور انتهائه) ──
+  build_macos_arm64:
+    name: Build & Test macOS (arm64)
+    needs: [prepare]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: ./linuxBuild
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Configure
+        run: ./configure
+
+      - name: Build Release
+        run: make -j"$(sysctl -n hw.ncpu)" release
+
+      - name: Smoke Test - Run Statements.alif
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          ALIF_BIN="linuxBuild/build/alif"
+          if [[ ! -x "$ALIF_BIN" ]]; then
+            echo "::error ::لم يتم العثور على الملف التنفيذي ${ALIF_BIN} على macOS arm64"
+            exit 1
+          fi
+          echo "🧪 تشغيل اختبار ${SMOKE_TEST_FILE} باستخدام ${ALIF_BIN}..."
+          printf '1\n%.0s' {1..50} | perl -e 'alarm 30; exec @ARGV' "$ALIF_BIN" "${{ env.SMOKE_TEST_FILE }}"
+          echo "✅ نجح اختبار التشغيل على macOS (arm64)"
+
+      - name: Strip & Stage macOS arm64 Binary (Raw)
+        if: needs.prepare.outputs.is_new_release == 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          BIN_NAME="aliflang-${{ needs.prepare.outputs.version_underscore }}-macarm64"
+          mkdir -p dist/artifacts
+          cp "linuxBuild/build/alif" "dist/artifacts/${BIN_NAME}"
+          strip -S -x "dist/artifacts/${BIN_NAME}" || true
+          chmod +x "dist/artifacts/${BIN_NAME}"
+
+      - name: Upload macOS arm64 Binary
+        if: needs.prepare.outputs.is_new_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alif-macarm64
           path: dist/artifacts/aliflang-*
           retention-days: 5
 
@@ -413,9 +458,7 @@ jobs:
           CXX_BIN="$TOOLCHAIN/bin/aarch64-linux-android24-clang++"
 
           ./configure
-          # 1) بناء وتشغيل freezemodule على المضيف x86_64 لتوليد الملفات المجمدة
           make -j"$(nproc)" build/freezemodule
-          # 2) مسح ملفات الكائنات (.o) للمضيف وبناء alif لـ Android arm64 (Makefile.in يتخطى تشغيل freezemodule تلقائياً عند وجود linux-android)
           find build -name '*.o' -delete
           make -j"$(nproc)" release CPP="${CXX_BIN}"
 
@@ -458,11 +501,11 @@ jobs:
           retention-days: 5
 
   # ====================================================
-  # 3. المرحلة الثالثة: استخراج التغييرات، البصمات، والنشر (GitHub Release)
+  # 3. المرحلة الثالثة: النشر الفوري (بدون انتظار طابور macOS arm64)
   # ====================================================
   release:
     name: Extract Notes, Attest & Publish Release
-    needs: [prepare, build_linux, build_macos, build_windows, build_android]
+    needs: [prepare, build_linux, build_macos_x64, build_windows, build_android]
     if: needs.prepare.outputs.is_new_release == 'true' && !failure() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -476,7 +519,7 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Download All Platform Binaries
+      - name: Download Ready Platform Binaries
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -495,30 +538,121 @@ jobs:
           subject-path: "release-assets/aliflang-*"
 
       - name: Fetch Previous Release Metadata (Before Publish)
+        id: prev_release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUR_TAG: ${{ needs.prepare.outputs.current_tag }}
         run: |
+          set -euo pipefail
           curl -fsSL -H "Authorization: token ${GH_TOKEN}" \
             "https://api.github.com/repos/${{ github.repository }}/releases/latest" \
             > /tmp/prev_release.json || echo '{"assets":[]}' > /tmp/prev_release.json
+
+          PREV_TAG="$(jq -r '.tag_name // empty' /tmp/prev_release.json)"
+          if [[ -z "$PREV_TAG" || "$PREV_TAG" == "$CUR_TAG" ]]; then
+            PREV_TAG="$(curl -fsSL -H "Authorization: token ${GH_TOKEN}" \
+              "https://api.github.com/repos/${{ github.repository }}/releases?per_page=10" \
+              | jq -r --arg cur "$CUR_TAG" '[.[] | select(.tag_name != $cur)][0].tag_name // empty' || true)"
+          fi
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Extract Changelog Section for Release
         shell: bash
         env:
           LANG: C.UTF-8
           LC_ALL: C.UTF-8
+          VER: ${{ needs.prepare.outputs.version_name }}
+          CUR_TAG: ${{ needs.prepare.outputs.current_tag }}
+          PREV_TAG: ${{ steps.prev_release.outputs.prev_tag }}
         run: |
           set -euo pipefail
-          bash .github/scripts/extract-release-notes.sh \
-            --version "${{ needs.prepare.outputs.version_name }}" \
-            --version-file "${{ env.VERSION_FILE }}" \
-            --changelog "${{ env.CHANGELOG_FILE }}" \
-            --output "release_notes.md"
+          if [[ -f ".github/scripts/extract-release-notes.sh" ]]; then
+            bash .github/scripts/extract-release-notes.sh \
+              --version "$VER" \
+              --version-file "${{ env.VERSION_FILE }}" \
+              --changelog "${{ env.CHANGELOG_FILE }}" \
+              --output "release_notes.md"
+          else
+            SECTION_TMP="$(mktemp)"
+            trap 'rm -f "$SECTION_TMP"' EXIT
+
+            awk -v ver="$VER" '
+              BEGIN { found = 0; in_code = 0; n = 0 }
+              /^```/ { in_code = !in_code }
+              !in_code && /^# / {
+                if (found) exit
+                pos = index($0, ver)
+                if (pos > 0) {
+                  before = (pos > 1) ? substr($0, pos - 1, 1) : ""
+                  after = substr($0, pos + length(ver), 1)
+                  if (before !~ /[0-9.]/ && after !~ /[0-9.]/) {
+                    found = 1
+                    next
+                  }
+                }
+              }
+              found { lines[n++] = $0 }
+              END {
+                while (n > 0 && (lines[n - 1] ~ /^[[:space:]]*$/ || lines[n - 1] == "---")) n--
+                for (i = 0; i < n; i++) print lines[i]
+              }
+            ' "${{ env.CHANGELOG_FILE }}" > "$SECTION_TMP"
+
+            if [[ ! -s "$SECTION_TMP" ]]; then
+              echo "::error ::لم يتم العثور على قسم للإصدار $VER في ${{ env.CHANGELOG_FILE }}" >&2
+              exit 1
+            fi
+
+            HEADER_LINE="$(awk -v ver="$VER" '
+              /^```/ { in_code = !in_code }
+              !in_code && /^# / {
+                pos = index($0, ver)
+                if (pos > 0) {
+                  before = (pos > 1) ? substr($0, pos - 1, 1) : ""
+                  after = substr($0, pos + length(ver), 1)
+                  if (before !~ /[0-9.]/ && after !~ /[0-9.]/) {
+                    print; exit
+                  }
+                }
+              }
+            ' "${{ env.CHANGELOG_FILE }}")"
+
+            RELEASE_DATE=""
+            if [[ "$HEADER_LINE" == *"|"* ]]; then
+              RELEASE_DATE="$(echo "$HEADER_LINE" | awk -F'|' '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')"
+            fi
+
+            {
+              echo "## لغة البرمجة العربية ألف — الإصدار ${VER}"
+              if [[ -n "$RELEASE_DATE" ]]; then
+                echo "**${RELEASE_DATE}**"
+              fi
+              echo ""
+              echo "### ما الجديد في هذا الإصدار"
+              echo ""
+              sed -E 's/^- (#### )/\n\1/' "$SECTION_TMP" | awk 'NF {started=1} started {print}'
+              echo ""
+              echo "---"
+              echo ""
+              echo "### التحقق من سلامة الملفات"
+              echo "يمكنك التحقق من بصمة الملفات بعد التحميل باستخدام ملف \`SHA256SUMS.txt\` المرفق مع الإصدار."
+              echo ""
+              echo "للمزيد من التفاصيل والتوثيق، تفضّل بزيارة الموقع الرسمي:"
+              echo "https://www.aliflang.org"
+            } > release_notes.md
+          fi
+
+          if [[ -n "$PREV_TAG" && "$PREV_TAG" != "$CUR_TAG" ]]; then
+            {
+              echo ""
+              echo "**سجل التغييرات الكامل:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${CUR_TAG}"
+            } >> release_notes.md
+          fi
 
       - name: Debug - Verify Release Notes & Binaries
         run: |
           echo "=========================================="
-          echo "📦 الملفات الجاهزة للنشر:"
+          echo "📦 الملفات الجاهزة للنشر الفوري:"
           ls -lh release-assets/
           echo "------------------------------------------"
           echo "📄 معاينة release_notes.md:"
@@ -566,11 +700,42 @@ jobs:
             fi
           done
 
+  # ── 3B: إلحاق نسخة macOS arm64 بالإصدار المنشور فور انتهائها ──
+  attach_macos_arm64:
+    name: Attach macOS (arm64) to Release
+    needs: [prepare, release, build_macos_arm64]
+    if: needs.prepare.outputs.is_new_release == 'true' && needs.build_macos_arm64.result == 'success' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: Production
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download macOS arm64 Binary
+        uses: actions/download-artifact@v4
+        with:
+          name: alif-macarm64
+          path: macarm64-assets
+
+      - name: Attest Build Provenance (macOS arm64)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "macarm64-assets/aliflang-*"
+
+      - name: Attach macOS arm64 to Existing Release
+        uses: softprops/action-gh-release@v2.2.2
+        with:
+          tag_name: ${{ needs.prepare.outputs.current_tag }}
+          files: |
+            macarm64-assets/aliflang-*
+
   # ====================================================
-  # 4. المرحلة الرابعة: تحديث حزم AUR (alif و alif-git)
+  # 4. المرحلة الرابعة: تحديث حزمة AUR (alif)
   # ====================================================
   update_aur:
-    name: Update AUR (${{ matrix.package }})
+    name: Update AUR (alif)
     needs: [prepare, release]
     if: needs.prepare.outputs.is_new_release == 'true' && !inputs.skip_aur && !failure() && !cancelled()
     runs-on: ubuntu-latest
@@ -578,10 +743,6 @@ jobs:
     environment: Production
     container:
       image: archlinux:latest
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [alif, alif-git]
 
     steps:
       - name: Install Arch Packaging & SSH Tools
@@ -593,21 +754,32 @@ jobs:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "::error ::المتغير السري AUR_SSH_PRIVATE_KEY غير موجود في بيئة Production."
+            exit 1
+          fi
+
           useradd -m builder
           echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
 
           mkdir -p /home/builder/.ssh
           chmod 700 /home/builder/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/id_ed25519
+          # إزالة محارف \r إن وجدت وضمان سطر جديد في نهاية المفتاح الخاص
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > /home/builder/.ssh/id_ed25519
           chmod 600 /home/builder/.ssh/id_ed25519
           ssh-keyscan -t ed25519,rsa aur.archlinux.org >> /home/builder/.ssh/known_hosts
           chown -R builder:builder /home/builder/.ssh
+
+          if ! ssh-keygen -l -f /home/builder/.ssh/id_ed25519 >/dev/null 2>&1; then
+            echo "::error ::تنسيق AUR_SSH_PRIVATE_KEY غير صالح — تأكد من نسخ المفتاح الخاص كاملاً من cat ~/.ssh/aur_ci وليس .pub"
+            exit 1
+          fi
 
       - name: Clone, Update PKGBUILD & Push to AUR
         run: |
           su - builder -c '
             set -euo pipefail
-            PKG="${{ matrix.package }}"
+            PKG="alif"
             VER="${{ needs.prepare.outputs.version_name }}"
 
             git config --global user.name "Alif Release Bot"
@@ -618,10 +790,7 @@ jobs:
 
             sed -i -E "s/^pkgver=.*/pkgver=${VER}/" PKGBUILD
             sed -i -E "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-
-            if [[ "$PKG" != *-git ]]; then
-              updpkgsums
-            fi
+            updpkgsums
 
             makepkg --printsrcinfo > .SRCINFO
 
@@ -638,58 +807,58 @@ jobs:
   # ====================================================
   # 5. المرحلة الخامسة: إرسال إشعار الإصدار إلى تيليجرام
   # ====================================================
-  notify_telegram:
-    name: Notify Telegram Topic
-    needs: [prepare, release]
-    if: needs.prepare.outputs.is_new_release == 'true' && !inputs.skip_telegram && !failure() && !cancelled()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: Production
-    continue-on-error: true
-    steps:
-      - name: Download Release Notes
-        uses: actions/download-artifact@v4
-        with:
-          name: release-notes-md
+  # notify_telegram:
+  #   name: Notify Telegram Topic
+  #   needs: [prepare, release]
+  #   if: needs.prepare.outputs.is_new_release == 'true' && !inputs.skip_telegram && !failure() && !cancelled()
+  #   runs-on: ubuntu-latest
+  #   timeout-minutes: 5
+  #   environment: Production
+  #   continue-on-error: true
+  #   steps:
+  #     - name: Download Release Notes
+  #       uses: actions/download-artifact@v4
+  #       with:
+  #         name: release-notes-md
 
-      - name: Send Telegram Announcement
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          THREAD_ID: ${{ env.TELEGRAM_THREAD_ID }}
-          VER: ${{ needs.prepare.outputs.version_name }}
-          TAG: ${{ needs.prepare.outputs.current_tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
+  #     - name: Send Telegram Announcement
+  #       env:
+  #         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+  #         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+  #         THREAD_ID: ${{ env.TELEGRAM_THREAD_ID }}
+  #         VER: ${{ needs.prepare.outputs.version_name }}
+  #         TAG: ${{ needs.prepare.outputs.current_tag }}
+  #         REPO: ${{ github.repository }}
+  #       run: |
+  #         set -euo pipefail
 
-          RELEASE_URL="https://github.com/${REPO}/releases/tag/${TAG}"
-          BODY="$(cat release_notes.md)"
+  #         RELEASE_URL="https://github.com/${REPO}/releases/tag/${TAG}"
+  #         BODY="$(cat release_notes.md)"
 
-          MSG="$(python3 - "$VER" "$RELEASE_URL" "$BODY" << 'PY'
-          import html, sys
+  #         MSG="$(python3 - "$VER" "$RELEASE_URL" "$BODY" << 'PY'
+  #         import html, sys
 
-          ver, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
-          header = f"🚀 <b>إصدار جديد من لغة البرمجة العربية ألف ({html.escape(ver)})</b>\n\n"
-          footer = f"\n\n📥 <b>رابط التحميل والتفاصيل:</b>\n{html.escape(url)}"
-          budget = 3800 - len(header) - len(footer)
+  #         ver, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
+  #         header = f"🚀 <b>إصدار جديد من لغة البرمجة العربية ألف ({html.escape(ver)})</b>\n\n"
+  #         footer = f"\n\n📥 <b>رابط التحميل والتفاصيل:</b>\n{html.escape(url)}"
+  #         budget = 3800 - len(header) - len(footer)
 
-          safe_lines = []
-          used = 0
-          for line in body.splitlines():
-              esc = html.escape(line)
-              if used + len(esc) + 1 > budget:
-                  safe_lines.append("...")
-                  break
-              safe_lines.append(esc)
-              used += len(esc) + 1
+  #         safe_lines = []
+  #         used = 0
+  #         for line in body.splitlines():
+  #             esc = html.escape(line)
+  #             if used + len(esc) + 1 > budget:
+  #                 safe_lines.append("...")
+  #                 break
+  #             safe_lines.append(esc)
+  #             used += len(esc) + 1
 
-          print(header + "\n".join(safe_lines) + footer)
-          PY
-          )"
+  #         print(header + "\n".join(safe_lines) + footer)
+  #         PY
+  #         )"
 
-          curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d "chat_id=${TELEGRAM_CHAT_ID:-@aliflang}" \
-            -d "message_thread_id=${THREAD_ID}" \
-            -d "parse_mode=HTML" \
-            --data-urlencode "text=${MSG}"
+  #         curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+  #           -d "chat_id=${TELEGRAM_CHAT_ID:-@aliflang}" \
+  #           -d "message_thread_id=${THREAD_ID}" \
+  #           -d "parse_mode=HTML" \
+  #           --data-urlencode "text=${MSG}"
